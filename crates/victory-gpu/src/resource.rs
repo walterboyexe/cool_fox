@@ -1808,17 +1808,19 @@ fn room_percent() -> u64 {
     })
 }
 
-/// For the card accounting line ([`card_accounting`]): the title texture
-/// made for a view of memory at `address` with the resource description
-/// `desc`, if there is one ([`texture_at`] makes it; this does not).
+/// For the card accounting line ([`card_accounting`]): the state of a title
+/// texture made for a view of memory at `address` with description `desc`,
+/// if there is one. The map lock protects this read without treating
+/// accounting as a texture use.
 #[cfg(windows)]
-pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
+pub(crate) fn placed_copy_state(address: u64, desc: &[u32; 14]) -> Option<(u8, u64, u64)> {
     // Without the filler words and with them: whichever `texture_at` keeps.
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    let &r = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
+    copy_state(r as This)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2026,10 +2028,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 }
 
 /// Lets go of the host copies of textures the title fills that nothing
-/// names any more: placed textures were never released (one host texture
-/// per address and description ever viewed: 18,639 of them, 2.5 GB, after
-/// nine minutes of run 24), nor those of texture objects before the title
-/// released them. A host copy goes when
+/// names any more. Copies made for view-at-address resources use a 30-second
+/// idle limit even when video memory is plentiful; their resource-map entries
+/// are removed after the copy is retired and no slot or list holds it. Copies
+/// of title-owned resources retain the normal video-memory policy. A host
+/// copy goes when
 /// - the title fills the texture ([`fills`]) and the host never copied
 ///   into it: its contents are in title memory;
 /// - only the resource holds it: no list not yet reset names it (a list
@@ -2048,6 +2051,23 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// Every caller uses it at once, within the title's call.
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
+#[cfg(windows)]
+const PLACED_VIEW_IDLE_MS: u64 = 30_000;
+#[cfg(windows)]
+const PLACED_VIEW_IDLE_FRAMES: u64 = 60;
+
+#[cfg(windows)]
+fn texture_idle_window(placed: bool, idle_ms: u64, idle_frames: u64) -> (u64, u64) {
+    if placed {
+        (
+            idle_ms.min(PLACED_VIEW_IDLE_MS),
+            idle_frames.max(PLACED_VIEW_IDLE_FRAMES),
+        )
+    } else {
+        (idle_ms, idle_frames)
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -2083,81 +2103,101 @@ pub(crate) fn let_go_idle() {
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
-    let all = textures();
-    // With a limit, the longest idle first.
-    let mut by_age: Vec<(u64, usize)> = Vec::new();
-    if most != u64::MAX {
-        for &at in all.iter() {
-            // SAFETY: as below.
-            let r = unsafe { &*(at as *const Resource) };
-            let used = r.host.used.load(Relaxed);
-            if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
-                by_age.push((used & 0xffff_ffff, at));
-            }
-        }
-        by_age.sort_unstable();
-    }
-    // Without one, while textures are kept for minutes, a part of them at
-    // each look, the next one at the next: a play has over 100,000
-    // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
-    const PART: usize = 8192;
-    static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
-    let part = if most != u64::MAX {
-        0
-    } else if whole || idle_ms < 60_000 {
-        usize::MAX
-    } else {
-        PART
-    };
-    let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
     let began = std::time::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
-        // SAFETY: a texture leaves the table before it is freed, under the
-        // lock held here (`Drop for Resource`).
-        let r = unsafe { &*(at as *const Resource) };
-        // (Without its lock first: most were used lately or have none.)
-        let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
-            continue;
-        }
-        let gone = {
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-            let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
-                    && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
-            });
-            if idle {
-                // Under the lock: the next use must not find the staging
-                // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
-                r.host.wanted.store(u32::MAX, Relaxed);
-                made.take()
-            } else {
-                None
+    // With a limit, the longest idle first.
+    {
+        let all = textures();
+        let mut by_age: Vec<(u64, usize)> = Vec::new();
+        if most != u64::MAX {
+            for &at in all.iter() {
+                // SAFETY: as below.
+                let r = unsafe { &*(at as *const Resource) };
+                let used = r.host.used.load(Relaxed);
+                let (wait, frames) =
+                    texture_idle_window(r.host.placed.load(Relaxed), idle_ms, IDLE_FRAMES);
+                if used != 0 && fills(&r.desc) && crate::host::long_ago(used, wait, frames) {
+                    by_age.push((used & 0xffff_ffff, at));
+                }
             }
+            by_age.sort_unstable();
+        }
+        // Without one, while textures are kept for minutes, a part of them at
+        // each look, the next one at the next: a play has over 100,000
+        // (`VICTORY_TEXTURE_SWEEP=whole`: all each time, as before).
+        const PART: usize = 8192;
+        static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let whole = *WHOLE.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_some_and(|v| v == "whole"));
+        let part = if most != u64::MAX {
+            0
+        } else if whole || idle_ms < 60_000 {
+            usize::MAX
+        } else {
+            PART
         };
-        if let Some((host, _)) = gone {
-            r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
-            bytes += host.bytes;
-            if first.is_none() {
-                first = Some(at);
+        let from = if part == PART { FROM.load(Relaxed) } else { 0 };
+        let mut looked = 0;
+        for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+            if bytes >= most {
+                break;
             }
-            crate::host::retire(host);
+            looked += 1;
+            if part == PART {
+                FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
+            }
+            // SAFETY: a texture leaves the table before it is freed, under the
+            // lock held here (`Drop for Resource`).
+            let r = unsafe { &*(at as *const Resource) };
+            // (Without its lock first: most were used lately or have none.)
+            let placed = r.host.placed.load(Relaxed);
+            let used = r.host.used.load(Relaxed);
+            let (wait, frames) = texture_idle_window(placed, idle_ms, IDLE_FRAMES);
+            if used == 0
+                || !fills(&r.desc)
+                || !crate::host::long_ago(used, wait, frames)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let idle = made.as_ref().is_some_and(|(host, _)| {
+                    let used = r.host.used.load(Relaxed);
+                    let (wait, frames) = texture_idle_window(placed, idle_ms, IDLE_FRAMES);
+                    crate::host::long_ago(used, wait, frames)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                });
+                if idle {
+                    // Under the lock: the next use must not find the staging
+                    // state of the texture let go (it says "uploaded").
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
         }
+    }
+    let pruned = prune_idle_placed_views(PLACED_VIEW_IDLE_MS, PLACED_VIEW_IDLE_FRAMES);
+    if pruned > 0 {
+        let alive = PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        tracing::info!(pruned, alive, "idle placed view resources released");
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -2377,8 +2417,78 @@ impl Drop for HostTexture {
     }
 }
 
-/// How many textures placed in title memory have a resource of ours
-/// (never released), for the memory line.
+#[cfg(windows)]
+fn prune_idle_placed_views(idle_ms: u64, idle_frames: u64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    const PER_SWEEP: usize = 2048;
+    const SWEEP_EVERY_FRAMES: u64 = 60;
+    type Key = (u64, [u32; 14]);
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    static AFTER: std::sync::Mutex<Option<Key>> = std::sync::Mutex::new(None);
+    let frame = crate::frame::current();
+    let previous = LAST.load(Relaxed);
+    if previous != u64::MAX && frame.saturating_sub(previous) < SWEEP_EVERY_FRAMES {
+        return 0;
+    }
+    if LAST
+        .compare_exchange(previous, frame, Relaxed, Relaxed)
+        .is_err()
+    {
+        return 0;
+    }
+
+    let mut gone = Vec::new();
+    {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut after = AFTER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys: Vec<Key> = match *after {
+            Some(key) => map
+                .range((Excluded(key), Unbounded))
+                .take(PER_SWEEP)
+                .map(|(key, _)| *key)
+                .collect(),
+            None => map.keys().take(PER_SWEEP).copied().collect(),
+        };
+        if keys.is_empty() && after.is_some() {
+            *after = None;
+            keys.extend(map.keys().take(PER_SWEEP).copied());
+        }
+        *after = (keys.len() == PER_SWEEP).then(|| *keys.last().unwrap());
+        for key in keys {
+            let Some(&at) = map.get(&key) else {
+                continue;
+            };
+            // SAFETY: the map owns the resource's initial COM reference.
+            let r = unsafe { &*(at as *const Resource) };
+            if !r.host.placed.load(Relaxed) || !fills(&r.desc) {
+                continue;
+            }
+            if !crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, idle_frames)
+                || crate::texture::host_wrote(at)
+            {
+                continue;
+            }
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            if made.is_none() {
+                drop(made);
+                map.remove(&key);
+                gone.push(at);
+            }
+        }
+    }
+    let count = gone.len();
+    for at in gone {
+        // The host copy, if any, was retired through `late_release` before
+        // this entry became eligible; lists and descriptor slots cannot
+        // still name it.
+        object::release_boxed::<Resource>(at as This);
+    }
+    count
+}
+
+/// How many textures placed in title memory currently have a resource of
+/// ours, for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
@@ -2973,12 +3083,20 @@ pub(crate) extern "system" fn create_at_address(
 /// resource object (device 0x230, the title's streamed and
 /// interface textures), by address and description: a resource at that
 /// address, made the first time a draw reads one.
-/// The resource is kept for the run (views and lists name its address);
-/// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// Its host texture is made lazily and let go when no slot or list names it
+/// and it has been idle; the resource-map entry is then pruned as well
+/// ([`let_go_idle`]).
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+fn note_placed_use(this: This) {
+    resource(this)
+        .host
+        .used
+        .store(crate::host::moment(), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`].
@@ -3061,16 +3179,17 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 }
 
 /// The resource [`texture_at`] made for a texture placed at `address` with
-/// the description `desc`, if it has made one: never made here (for the
-/// frame listing, which must not count as a use).
+/// the description `desc`, if it has made one: never made here. Looking it
+/// up renews its idle grace period.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
     let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    let &found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
+    note_placed_use(found as This);
+    Some(found as This)
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3081,7 +3200,8 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
 }
 
 /// The resource for a texture placed at `address` with the resource
-/// description `desc` (as words), made on first use.
+/// description `desc` (as words), made on first use and released after its
+/// host copy and views have been idle.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
@@ -3116,6 +3236,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        note_placed_use(r as This);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3142,6 +3263,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    note_placed_use(out);
     Some(out)
 }
 
@@ -3358,6 +3480,14 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn view_at_address_resources_use_a_bounded_idle_window() {
+        assert_eq!(texture_idle_window(true, 600_000, 4), (30_000, 60));
+        assert_eq!(texture_idle_window(true, 2_500, 4), (2_500, 60));
+        assert_eq!(texture_idle_window(false, 600_000, 4), (600_000, 4));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

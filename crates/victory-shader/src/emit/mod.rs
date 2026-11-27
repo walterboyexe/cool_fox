@@ -480,6 +480,10 @@ pub fn with_wave_wide<T>(on: bool, translate: impl FnOnce() -> T) -> T {
     translate()
 }
 
+fn wave_wide_enabled(explicit: Option<bool>, scoped: bool) -> bool {
+    explicit.unwrap_or(scoped)
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -492,17 +496,10 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
-    // Keep the general wave-wide form opt-in: the game run lost the GPU after these
-    // barriers were enabled automatically for every one-wave group. The insertion guard
-    // below still applies to opt-in shaders.
+    // Keep wave-wide lowering opt-in: group barriers in wave64 programs have caused device
+    // loss on the target GPU. The insertion guard below still applies to opted-in shaders.
     let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-    let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-        && matches!(
-            c.digest,
-            [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-        );
-    let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+    let wide_on = wave_wide_enabled(wide_option.as_ref().map(|v| v == "1"), WIDE_HERE.get());
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -609,17 +606,7 @@ pub fn emit(
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
         let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
-        // Both archived kernels use one logical wave per group and have
-        // validated wave32 PSOs on RTX. Explicit policy wins.
-        let scene_kernel = matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
-            && matches!(
-                c.digest,
-                [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
-                    | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
-            );
-        let wide_on = wide_option
-            .as_ref()
-            .map_or_else(|| scene_kernel || WIDE_HERE.get(), |v| v == "1");
+        let wide_on = wave_wide_enabled(wide_option.as_ref().map(|v| v == "1"), WIDE_HERE.get());
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().
@@ -1122,6 +1109,14 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn wave_wide_lowering_requires_an_explicit_or_hash_scoped_opt_in() {
+        assert!(!super::wave_wide_enabled(None, false));
+        assert!(super::wave_wide_enabled(None, true));
+        assert!(super::wave_wide_enabled(Some(true), false));
+        assert!(!super::wave_wide_enabled(Some(false), true));
+    }
 
     /// The LLVM text `dxc -dumpbin` prints for a DXIL container, when dxc
     /// is installed.

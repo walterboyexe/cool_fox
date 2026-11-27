@@ -220,11 +220,14 @@ fn bake_exact() -> bool {
 }
 
 /// Whether a texture found changed with nothing to tell of it is looked at
-/// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
-/// before).
+/// again in the next frame (`VICTORY_RECHECK_SOON=1`; off by default).
 fn recheck_soon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| recheck_soon_enabled(std::env::var_os("VICTORY_RECHECK_SOON").as_deref()))
+}
+
+fn recheck_soon_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value != "0")
 }
 
 /// Frames ahead the pass before a bake takes slots from that are due only
@@ -487,9 +490,9 @@ pub(crate) struct State {
     /// address; 0 for none) → dynamic slot, and the host copy the slot
     /// shows: later draws of the list bring that one up to date, whatever
     /// copy the address would find by then (`shadow.rs` `tails`).
-    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -775,6 +778,11 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
 const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+
+fn changed_recheck(looks: u8) -> (u64, u8) {
+    let next = (usize::from(looks) + 1).min(RECHECK_FRAMES.len() - 1);
+    (RECHECK_FRAMES[next], next as u8)
+}
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -2358,7 +2366,10 @@ impl State {
         // frame has several, and together they get `bake_ms`.
         static BAKED_MS: AtomicU64 = AtomicU64::new(0);
         let frame = crate::frame::current();
-        let first = FRAME.swap(frame, Ordering::Relaxed) != frame;
+        // Looked at before it is swapped: every draw asks, on many threads,
+        // and only the first of a frame needs to write the shared line.
+        let first =
+            FRAME.load(Ordering::Relaxed) != frame && FRAME.swap(frame, Ordering::Relaxed) != frame;
         if first {
             BAKED_MS.store(0, Ordering::Relaxed);
         }
@@ -2518,8 +2529,8 @@ impl State {
             let state = match heap.handle(index).and_then(crate::descriptor::view) {
                 Some(View::Placed(false, resource, desc)) if resource[0] != 1 => {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    match crate::resource::placed_known(address, &resource) {
-                        Some(texture) => crate::resource::copy_state(texture),
+                    match crate::resource::placed_copy_state(address, &resource) {
+                        Some(state) => Some(state),
                         // No title texture was made for it: the pass never
                         // got as far as making one.
                         None => Some((0, crate::resource::placed_bytes(&resource).unwrap_or(0), address)),
@@ -2553,8 +2564,8 @@ impl State {
     /// itself (streamed pages, layout-library copies) whose views sit in the
     /// view heap are created (placed textures have no host texture until
     /// something reads them) and uploaded, as a table read would do, for
-    /// shaders that pick them by a computed index. Within a budget of bytes
-    /// per frame and in all; the rest waits for later lists and frames.
+    /// shaders that pick them by a computed index. Within byte and shared
+    /// time budgets per frame; the rest waits for later lists and frames.
     /// The most recently written slots first (`TextureQueue::due`); slots
     /// draws read through tables are not in the queue.
     /// shortcut: uploaded once, and again only when the title rewrites the
@@ -2575,6 +2586,22 @@ impl State {
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
             return true;
         }
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let pass_started = std::time::Instant::now();
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static SPENT: AtomicU64 = AtomicU64::new(0);
+        static SPENT_US: AtomicU64 = AtomicU64::new(0);
+        let frame = crate::frame::current();
+        if FRAME.swap(frame, Ordering::Relaxed) != frame {
+            SPENT.store(0, Ordering::Relaxed);
+            SPENT_US.store(0, Ordering::Relaxed);
+        }
+        let _frame_charge = (!required).then(|| FramePassCharge {
+            frame,
+            current_frame: &FRAME,
+            spent_us: &SPENT_US,
+            started: pass_started,
+        });
         let memory = crate::host::host().and_then(|h| h.video_memory());
         // `VICTORY_TEXTURE_STAGE_MB` sets it: a backlog of tens of thousands of
         // textures (a scene's first minutes) then drains in fewer frames.
@@ -2593,12 +2620,6 @@ impl State {
                 }
             }
         };
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-        static SPENT: AtomicU64 = AtomicU64::new(0);
-        let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) != frame {
-            SPENT.store(0, Ordering::Relaxed);
-        }
         // No more of them are made while the card has no room
         // (`resource::room`): by what is alive now, not by what was ever
         // staged (4 GB in all, after which later textures stayed empty for
@@ -2681,13 +2702,12 @@ impl State {
             user_data: 0,
             slot: 0,
         };
-        // Also within a time per pass: the pass runs on a thread that
-        // records the frame, and making and staging 192 MB of textures took
-        // 1.6-2.2 s of each of the world's first twenty frames (run 20).
-        // The rest waits for the next frames, as it does past the bytes.
+        // The ordinary pass runs on a thread that records the frame. Share
+        // its time ceiling across heaps, so a busy frame cannot spend it once
+        // per heap. Bake uploads keep their separate synchronous budget.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12)
         }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
@@ -2724,7 +2744,16 @@ impl State {
         }
         let mut served = true;
         for (index, write) in due {
-            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
+            let over_time = if required {
+                began.elapsed() > span
+            } else {
+                texture_time_exhausted(
+                    SPENT_US.load(Ordering::Relaxed),
+                    duration_micros(pass_started.elapsed()),
+                    duration_micros(span),
+                )
+            };
+            if SPENT.load(Ordering::Relaxed) >= bytes_at_most || over_time {
                 served = false;
                 break;
             }
@@ -2747,12 +2776,11 @@ impl State {
             // first look for the rest of the run. The look reads 48 KiB;
             // only a changed texture is uploaded again.
             // `VICTORY_HEAP_RECHECK=0`: uploaded once, as before.
-            // One found changed by such a look is looked at in the next frame
-            // again: the textures left that change unnoticed are ones the
-            // title paints all the time through another view of their pages
-            // (all their blocks are shown at other addresses too), and each
-            // was shown four frames late, over and over.
+            // Textures found changing are checked with a progressively longer
+            // delay, capped at the last `RECHECK_FRAMES` interval, rather than
+            // restarting at four frames after every upload.
             let mut again_in = RECHECK_FRAMES[0];
+            let mut recheck_looks = 0;
             if let Some((at, len, print, looks, uploaded)) = host.texture_slot_checked(index) {
                 if crate::texture::fingerprint(at, len) == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
@@ -2764,6 +2792,7 @@ impl State {
                     }
                     continue;
                 }
+                (again_in, recheck_looks) = changed_recheck(looks);
                 if recheck_soon() {
                     again_in = 1;
                 }
@@ -2966,7 +2995,15 @@ impl State {
                 match memory {
                     Some((at, len)) => {
                         let print = crate::texture::fingerprint(at, len);
-                        host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                        host.texture_slot_recheck(
+                            index,
+                            write,
+                            frame + again_in,
+                            (at, len),
+                            print,
+                            recheck_looks,
+                            frame,
+                        );
                     }
                     None => host.texture_slot_done(index, write, again),
                 }
@@ -3097,7 +3134,15 @@ impl State {
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);
-                    host.texture_slot_recheck(index, write, frame + again_in, (at, len), print, 0, frame);
+                    host.texture_slot_recheck(
+                        index,
+                        write,
+                        frame + again_in,
+                        (at, len),
+                        print,
+                        recheck_looks,
+                        frame,
+                    );
                 }
                 None => host.texture_slot_done(index, write, again),
             }
@@ -4996,9 +5041,50 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+struct FramePassCharge<'a> {
+    frame: u64,
+    current_frame: &'a AtomicU64,
+    spent_us: &'a AtomicU64,
+    started: std::time::Instant,
+}
+
+impl Drop for FramePassCharge<'_> {
+    fn drop(&mut self) {
+        if self.current_frame.load(Ordering::Relaxed) == self.frame {
+            self.spent_us.fetch_add(duration_micros(self.started.elapsed()), Ordering::Relaxed);
+        }
+    }
+}
+
+fn duration_micros(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
+}
+
+fn texture_time_exhausted(spent_us: u64, elapsed_us: u64, budget_us: u64) -> bool {
+    spent_us.saturating_add(elapsed_us) >= budget_us
+}
+
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{
+        changed_recheck, recheck_soon_enabled, staging_budget_per_frame, texture_time_exhausted,
+    };
+
+    #[test]
+    fn immediate_texture_rechecks_are_opt_in() {
+        assert!(!recheck_soon_enabled(None));
+        assert!(recheck_soon_enabled(Some(std::ffi::OsStr::new("1"))));
+        assert!(!recheck_soon_enabled(Some(std::ffi::OsStr::new("0"))));
+    }
+
+    #[test]
+    fn repeatedly_changed_textures_back_off_rechecks() {
+        assert_eq!(changed_recheck(0), (12, 1));
+        assert_eq!(changed_recheck(1), (40, 2));
+        assert_eq!(changed_recheck(2), (120, 3));
+        assert_eq!(changed_recheck(3), (400, 4));
+        assert_eq!(changed_recheck(4), (400, 4));
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
@@ -5015,6 +5101,14 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    #[test]
+    fn texture_passes_share_a_saturating_frame_time_budget() {
+        assert!(!texture_time_exhausted(0, 11_999, 12_000));
+        assert!(texture_time_exhausted(0, 12_000, 12_000));
+        assert!(texture_time_exhausted(8_000, 4_000, 12_000));
+        assert!(texture_time_exhausted(u64::MAX, 1, u64::MAX));
     }
 }
 

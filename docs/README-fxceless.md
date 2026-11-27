@@ -108,6 +108,8 @@ use):
   (`VICTORY_CARD_ROOM_FOR_BUFFERS=1`, off).
 
 Tools and diagnostics:
+- Changed texture fingerprints normally use the existing recheck schedule;
+  looking again in the next frame is opt-in (`VICTORY_RECHECK_SOON=1`).
 - `victory translate <shader file> --warm all --jobs N` translates every
   shader ahead of a run, on the processor only (about 4.5 to 6.5 minutes
   here); the shader cache is keyed on the translator's source, so a new
@@ -134,8 +136,10 @@ Speed and memory:
 - Large title buffers get a copy in card memory, with shader writes found by hashing on the card.
 - Submissions can be sent ahead of the wait for the card (`VICTORY_LATE_WAIT`), with a relay thread that lands results as the card finishes (`VICTORY_RELAY`): in a first five-minute run the card's idle time behind the submitting thread fell from about 136 to 30 ms per frame.
 - Independent host-copy refreshes run in parallel by default on systems with at least four logical CPUs (`VICTORY_WIDE_REFRESH=0` disables this; `=1` forces it). This targets the serial memory reads that previously cost about 45–50 ms per frame on the test run.
+- `Play-VIctory.cmd` enables renderer ports 6 (`VICTORY_PORT_GUARD`) and 7 (`VICTORY_PORT_JOURNAL`); set either to `0` to disable it.
 - Title memory can be opened as a graphics heap so that buffers are used in place instead of copied (`VICTORY_INPLACE`, first stage only; a probe confirmed the approach on the test GPU).
 - The bindless texture queue no longer uploads stale views; the view table no longer grows without bound; the pipeline library is mapped instead of read into memory.
+- Hair-strand pipelines run only with `VICTORY_HAIR=1`; `Play-VIctory.cmd` sets this for the local RTX profile, while unset or `0` keeps them skipped.
 - An intermittent device loss was traced to the pipeline library file being replaced while mapped; fixed.
 
 - Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`VICTORY_SHADER_OPT=0` turns them off).

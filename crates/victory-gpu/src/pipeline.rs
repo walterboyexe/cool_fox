@@ -117,7 +117,7 @@ fn idle_without_rays(container: &[u8]) -> bool {
 }
 
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name. `VICTORY_HAIR` has them run.
+/// strands, by its name. `VICTORY_HAIR=1` has them run.
 /// shortcut: left out, as some of them do not translate (an address from a
 /// phi) and the others draw lines all over the screen without them.
 #[cfg(windows)]
@@ -143,7 +143,7 @@ fn hair_strands(container: &[u8]) -> bool {
         b"CS_CullMaskPass",
         b"CS_LodBlend",
     ];
-    if *RUN.get_or_init(|| std::env::var_os("VICTORY_HAIR").is_some()) {
+    if *RUN.get_or_init(|| hair_enabled(std::env::var_os("VICTORY_HAIR").as_deref())) {
         return false;
     }
     const END: &[u8] = b"_Wrapped";
@@ -159,6 +159,11 @@ fn hair_strands(container: &[u8]) -> bool {
                 .unwrap_or_default();
             NAMES.iter().any(|n| name.windows(n.len()).any(|w| w == *n))
         })
+}
+
+#[cfg(windows)]
+fn hair_enabled(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| value == "1")
 }
 
 /// The shared container for `bytes`.
@@ -853,6 +858,15 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn hair_shaders_require_an_explicit_one_to_run() {
+        assert!(!super::hair_enabled(None));
+        assert!(!super::hair_enabled(Some(std::ffi::OsStr::new("0"))));
+        assert!(!super::hair_enabled(Some(std::ffi::OsStr::new("true"))));
+        assert!(super::hair_enabled(Some(std::ffi::OsStr::new("1"))));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {
